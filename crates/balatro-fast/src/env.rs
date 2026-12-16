@@ -14,7 +14,7 @@ use jackdaw_core::area::AreaId;
 use jackdaw_core::game::Game;
 use jackdaw_core::rng::Rng;
 use jackdaw_core::run::RunSpec;
-use jackdaw_core::state::{BlindSlot, HandSort, Phase};
+use jackdaw_core::state::{BlindSlot, GameState, HandSort, Phase};
 use jackdaw_data::{CenterId, center_by_key};
 
 use crate::constants::{
@@ -106,6 +106,16 @@ fn order_hash(joker_ids: &[u32], hand_ids: &[u32]) -> u64 {
         mix(&mut h, u64::from(id));
     }
     h
+}
+
+/// Whether the run counts as won, mirroring `jackdaw_env::reward::run_won`.
+///
+/// Balatro sets `G.GAME.won` before the game-over test for the boss of exactly
+/// `win_ante` (G260), so a loss to the Ante-8 Boss leaves `won == true`; that is
+/// not a victory. A loss later in Endless mode keeps the win.
+#[inline]
+fn is_run_won(gs: &GameState) -> bool {
+    gs.won && !(gs.phase == Phase::GameOver && gs.round_resets.ante == gs.win_ante)
 }
 
 pub struct SingleEnv {
@@ -785,7 +795,7 @@ impl SingleEnv {
         }
 
         // Compute outcome-aligned reward.
-        let won = self.game.gs.won;
+        let won = is_run_won(&self.game.gs);
         let terminated = if self.endless {
             self.game.gs.phase == Phase::GameOver
         } else {
@@ -872,4 +882,102 @@ pub fn resample_hidden_state(game: &mut Game, seed_u64: u64) {
     let fresh_seed = random_balatro_seed(&mut rng_state);
     game.gs.rng = Rng::new(&fresh_seed);
     game.set_roll_bound(old_bound);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::{ACTION_DIM, D_GLOBAL, D_PREVIEW, D_TOKEN, MAX_TOKENS, NUM_SUBSETS};
+    use crate::obs::ObsOut;
+
+    fn won_game(phase: Phase, ante: f64) -> Game {
+        let mut game = Game::new_run(&RunSpec {
+            back: center_by_key("b_red").expect("b_red"),
+            stake: 1,
+            seed: "G260TEST".to_owned(),
+            challenge: None,
+        })
+        .expect("valid RunSpec");
+        game.gs.won = true;
+        game.gs.win_ante = 8.0;
+        game.gs.phase = phase;
+        game.gs.round_resets.ante = ante;
+        game
+    }
+
+    #[test]
+    fn ante8_boss_loss_is_not_a_win() {
+        let game = won_game(Phase::GameOver, 8.0);
+        assert!(!is_run_won(&game.gs));
+    }
+
+    #[test]
+    fn ante8_clear_is_a_win() {
+        let game = won_game(Phase::RoundEval, 8.0);
+        assert!(is_run_won(&game.gs));
+    }
+
+    #[test]
+    fn endless_loss_after_ante8_keeps_the_win() {
+        let game = won_game(Phase::GameOver, 9.0);
+        assert!(is_run_won(&game.gs));
+    }
+
+    /// Drive one `step` with a harmless out-of-range action to check the reported outcome.
+    fn step_once(env: &mut SingleEnv) -> StepResult {
+        let mut global = [0.0f32; D_GLOBAL];
+        let mut tok_valid = [0u8; MAX_TOKENS];
+        let mut tok_kind = [0i16; MAX_TOKENS];
+        let mut tok_center = [0i16; MAX_TOKENS];
+        let mut tok_slot = [0i16; MAX_TOKENS];
+        let mut tok_feats = [0.0f32; MAX_TOKENS * D_TOKEN];
+        let mut previews = [0.0f32; NUM_SUBSETS * D_PREVIEW];
+        let mut mask = [0u8; ACTION_DIM];
+        let mut obs = ObsOut {
+            global: &mut global,
+            tok_valid: &mut tok_valid,
+            tok_kind: &mut tok_kind,
+            tok_center: &mut tok_center,
+            tok_slot: &mut tok_slot,
+            tok_feats: &mut tok_feats,
+        };
+        env.step(ACTION_DIM, &mut obs, &mut previews, &mut mask)
+    }
+
+    fn test_env() -> SingleEnv {
+        SingleEnv::new(
+            0,
+            0x5EED,
+            vec![center_by_key("b_red").expect("b_red")],
+            vec![1],
+            100,
+            3,
+            RewardMode::Milestone,
+            true,
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn step_reports_ante8_boss_loss_as_not_won() {
+        let mut env = test_env();
+        env.game = won_game(Phase::GameOver, 8.0);
+
+        let res = step_once(&mut env);
+        assert!(!res.ep_won);
+        assert!(res.terminated);
+        assert!(res.reward < 4.0, "boss loss must not pay the win reward");
+    }
+
+    #[test]
+    fn step_reports_ante8_clear_as_won() {
+        let mut env = test_env();
+        env.game = won_game(Phase::RoundEval, 8.0);
+
+        let res = step_once(&mut env);
+        assert!(res.ep_won);
+        assert!(res.terminated);
+        assert_eq!(res.reward, 4.0, "a true Ante-8 clear pays the win reward");
+    }
 }
